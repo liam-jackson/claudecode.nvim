@@ -995,6 +995,8 @@ function M._cleanup_diff_state(tab_name, reason)
     return
   end
 
+  logger.debug("diff", "Cleaning up diff state for", tab_name, "reason:", reason)
+
   -- Clean up autocmds
   for _, autocmd_id in ipairs(diff_data.autocmd_ids or {}) do
     pcall(vim.api.nvim_del_autocmd, autocmd_id)
@@ -1007,20 +1009,16 @@ function M._cleanup_diff_state(tab_name, reason)
       pcall(vim.api.nvim_set_current_tabpage, diff_data.original_tab_number)
     end
 
-    -- Prefer closing the specific new tab we created, if we tracked its handle/number
+    -- Close the specific new tab we created using its handle
     if diff_data.new_tab_number and vim.api.nvim_tabpage_is_valid(diff_data.new_tab_number) then
-      -- Prefer closing by switching to the new tab then executing :tabclose
-      pcall(vim.api.nvim_set_current_tabpage, diff_data.new_tab_number)
-      pcall(vim.cmd, "tabclose")
+      -- Switch to the new tab and close it
+      local switch_ok = pcall(vim.api.nvim_set_current_tabpage, diff_data.new_tab_number)
+      if switch_ok then
+        pcall(vim.cmd, "tabclose")
+      end
       -- Restore original tab focus if still valid
       if diff_data.original_tab_number and vim.api.nvim_tabpage_is_valid(diff_data.original_tab_number) then
         pcall(vim.api.nvim_set_current_tabpage, diff_data.original_tab_number)
-      end
-    else
-      -- Fallback: close the previously current tab if it's still around and not the original
-      local current_tab = vim.api.nvim_get_current_tabpage()
-      if vim.api.nvim_tabpage_is_valid(current_tab) and current_tab ~= diff_data.original_tab_number then
-        pcall(vim.cmd, "tabclose " .. vim.api.nvim_tabpage_get_number(current_tab))
       end
     end
 
@@ -1045,16 +1043,32 @@ function M._cleanup_diff_state(tab_name, reason)
       end
     end
   else
-    -- Close new diff window if still open (only if not in a new tab)
-    if diff_data.new_window and vim.api.nvim_win_is_valid(diff_data.new_window) then
-      pcall(vim.api.nvim_win_close, diff_data.new_window, true)
+    -- Not in a new tab - clean up windows in the current tab
+
+    -- Turn off diff mode in all windows on the current tab
+    local current_tab = vim.api.nvim_get_current_tabpage()
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(current_tab)) do
+      if vim.api.nvim_win_is_valid(win) then
+        pcall(vim.api.nvim_win_call, win, function()
+          pcall(vim.cmd, "diffoff")
+        end)
+      end
     end
 
-    -- Turn off diff mode in target window if it still exists
-    if diff_data.target_window and vim.api.nvim_win_is_valid(diff_data.target_window) then
-      vim.api.nvim_win_call(diff_data.target_window, function()
-        vim.cmd("diffoff")
-      end)
+    -- Close windows that were created for the diff
+    -- We track which windows existed before the diff and close any new ones
+    if diff_data.windows_before_diff then
+      for _, win in ipairs(vim.api.nvim_tabpage_list_wins(current_tab)) do
+        if vim.api.nvim_win_is_valid(win) and not diff_data.windows_before_diff[win] then
+          -- This window was created for the diff - close it
+          pcall(vim.api.nvim_win_close, win, true)
+        end
+      end
+    else
+      -- Fallback: close only the new_window if we didn't track window state
+      if diff_data.new_window and vim.api.nvim_win_is_valid(diff_data.new_window) then
+        pcall(vim.api.nvim_win_close, diff_data.new_window, true)
+      end
     end
 
     -- After closing the diff in the same tab, restore terminal width if visible.
@@ -1149,6 +1163,16 @@ function M._setup_blocking_diff(params, resolution_callback)
       M._last_new_tab_number = new_tab_handle -- for debugging
     end
 
+    -- Track window state before creating the diff for proper cleanup
+    -- Only relevant when NOT creating a new tab (new tab cleanup is simpler)
+    local windows_before_diff = {}
+    if not created_new_tab then
+      local current_tab = vim.api.nvim_get_current_tabpage()
+      for _, win in ipairs(vim.api.nvim_tabpage_list_wins(current_tab)) do
+        windows_before_diff[win] = true
+      end
+    end
+
     -- Only look for existing windows if we're NOT in a new tab
     if not created_new_tab then
       if old_file_exists then
@@ -1239,6 +1263,7 @@ function M._setup_blocking_diff(params, resolution_callback)
       new_tab_number = new_tab_handle,
       had_terminal_in_original = had_terminal_in_original,
       terminal_win_in_new_tab = terminal_win_in_new_tab,
+      windows_before_diff = windows_before_diff,
       autocmd_ids = autocmd_ids,
       created_at = vim.fn.localtime(),
       status = "pending",
